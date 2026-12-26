@@ -1,0 +1,465 @@
+
+name: Windows 11 noVNC - 360 Minutes
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  windows11:
+    name: Windows 11 ARM64 Desktop
+    runs-on: windows-11-arm
+    timeout-minutes: 360
+
+    steps:
+
+      # 1. Check Windows 11 ARM64
+      - name: Check Windows Environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $os = Get-CimInstance Win32_OperatingSystem
+
+          Write-Host "OS: $($os.Caption)"
+          Write-Host "Version: $($os.Version)"
+          Write-Host "Architecture: $env:PROCESSOR_ARCHITECTURE"
+
+          if ($os.Caption -notmatch 'Windows 11') {
+            throw "Windows 11 is required."
+          }
+
+          if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
+            throw "Python is not installed on this runner."
+          }
+
+          python --version
+
+          Write-Host "WINDOWS 11 CHECK PASSED"
+
+      # 2. Install TightVNC x64
+      - name: Install TightVNC
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $msi = "$env:RUNNER_TEMP\tightvnc.msi"
+
+          Invoke-WebRequest `
+            'https://www.tightvnc.com/download/2.8.91/tightvnc-2.8.91-gpl-setup-64bit.msi' `
+            -OutFile $msi
+
+          $args = @(
+            '/i', $msi,
+            '/qn',
+            '/norestart',
+            'ADDLOCAL=Server',
+            'SERVER_REGISTER_AS_SERVICE=1',
+            'SERVER_ADD_FIREWALL_EXCEPTION=0',
+
+            'SET_ALLOWLOOPBACK=1',
+            'VALUE_OF_ALLOWLOOPBACK=1',
+
+            'SET_LOOPBACKONLY=1',
+            'VALUE_OF_LOOPBACKONLY=1',
+
+            'SET_USEVNCAUTHENTICATION=1',
+            'VALUE_OF_USEVNCAUTHENTICATION=0',
+
+            'SET_USEMIRRORDRIVER=1',
+            'VALUE_OF_USEMIRRORDRIVER=0',
+
+            'SET_ACCEPTRFBCONNECTIONS=1',
+            'VALUE_OF_ACCEPTRFBCONNECTIONS=1'
+          )
+
+          $p = Start-Process msiexec.exe `
+            -ArgumentList $args `
+            -Wait `
+            -PassThru
+
+          if ($p.ExitCode -notin @(0,3010)) {
+            throw "TightVNC install failed: $($p.ExitCode)"
+          }
+
+          # Configure VNC service registry
+          $key = 'HKLM:\SOFTWARE\TightVNC\Server'
+
+          New-Item -Path $key -Force | Out-Null
+
+          $settings = @{
+            AllowLoopback = 1
+            LoopbackOnly = 1
+            UseVncAuthentication = 0
+            UseMirrorDriver = 0
+            AcceptRfbConnections = 1
+            RfbPort = 5900
+            EnableFileTransfers = 0
+          }
+
+          foreach ($name in $settings.Keys) {
+            New-ItemProperty `
+              -Path $key `
+              -Name $name `
+              -Value $settings[$name] `
+              -PropertyType DWord `
+              -Force | Out-Null
+          }
+
+          $svc = Get-Service tvnserver -ErrorAction Stop
+
+          if ($svc.Status -ne 'Running') {
+            Start-Service tvnserver
+          }
+
+          $ready = $false
+
+          for ($i=0; $i -lt 45; $i++) {
+            if (Test-NetConnection 127.0.0.1 `
+                -Port 5900 -InformationLevel Quiet) {
+              $ready = $true
+              break
+            }
+
+            Start-Sleep 2
+          }
+
+          if (-not $ready) {
+            throw "TightVNC could not start on ARM64."
+          }
+
+          # Verify actual RFB protocol greeting
+          $tcp = [System.Net.Sockets.TcpClient]::new()
+
+          try {
+            $tcp.Connect('127.0.0.1',5900)
+
+            $stream = $tcp.GetStream()
+            $stream.ReadTimeout = 5000
+
+            $buffer = New-Object byte[] 12
+            $count = $stream.Read($buffer,0,12)
+
+            $banner = [Text.Encoding]::ASCII.GetString(
+              $buffer,0,$count
+            )
+
+            Write-Host "VNC GREETING: $banner"
+
+            if ($banner -notmatch '^RFB ') {
+              throw "Invalid VNC protocol greeting."
+            }
+          }
+          finally {
+            $tcp.Dispose()
+          }
+
+          Write-Host "VNC READY"
+          Write-Host "LOOPBACK ENABLED"
+          Write-Host "MIRROR DRIVER DISABLED"
+          Write-Host "NO VNC PASSWORD"
+
+      # 3. Install noVNC
+      - name: Install noVNC
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $python = (Get-Command python).Source
+
+          & $python -m pip install `
+            --disable-pip-version-check `
+            --no-deps `
+            websockify==0.13.0
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Websockify installation failed."
+          }
+
+          $noVNC = "$env:RUNNER_TEMP\noVNC"
+
+          git clone --depth 1 `
+            https://github.com/novnc/noVNC.git `
+            $noVNC
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "noVNC download failed."
+          }
+
+          if (-not (Test-Path "$noVNC\vnc.html")) {
+            throw "vnc.html not found."
+          }
+
+          Write-Host "NOVNC INSTALLED"
+
+      # 4. Start noVNC and Cloudflare together
+      - name: Start Windows Desktop
+        shell: pwsh
+        timeout-minutes: 360
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $python = (Get-Command python).Source
+          $noVNC = "$env:RUNNER_TEMP\noVNC"
+
+          # --------------------------------
+          # Start Websockify
+          # --------------------------------
+
+          $wsOut = "$env:RUNNER_TEMP\websockify-out.log"
+          $wsErr = "$env:RUNNER_TEMP\websockify-err.log"
+
+          $ws = Start-Process `
+            -FilePath $python `
+            -ArgumentList @(
+              '-m',
+              'websockify',
+              '--web',
+              $noVNC,
+              '127.0.0.1:6080',
+              '127.0.0.1:5900'
+            ) `
+            -PassThru `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput $wsOut `
+            -RedirectStandardError $wsErr
+
+          Write-Host "WEBSOCKIFY PID: $($ws.Id)"
+
+          # --------------------------------
+          # Check local noVNC
+          # --------------------------------
+
+          $localReady = $false
+
+          for ($i=0; $i -lt 45; $i++) {
+
+            if ($ws.HasExited) {
+              throw "Websockify exited."
+            }
+
+            try {
+              $r = Invoke-WebRequest `
+                'http://127.0.0.1:6080/vnc.html' `
+                -UseBasicParsing `
+                -TimeoutSec 5
+
+              if ($r.StatusCode -eq 200) {
+                $localReady = $true
+                break
+              }
+            }
+            catch {}
+
+            Start-Sleep 2
+          }
+
+          if (-not $localReady) {
+            if (Test-Path $wsErr) {
+              Get-Content $wsErr -Tail 50
+            }
+
+            throw "Local noVNC is unavailable."
+          }
+
+          Write-Host "LOCAL NOVNC: HTTP 200"
+
+          # --------------------------------
+          # Download Cloudflare
+          # --------------------------------
+
+          $cf = "$env:RUNNER_TEMP\cloudflared.exe"
+
+          Invoke-WebRequest `
+            'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' `
+            -OutFile $cf
+
+          & $cf --version
+
+          # --------------------------------
+          # Start Quick Tunnel
+          # --------------------------------
+
+          $cfOut = "$env:RUNNER_TEMP\cloudflare-out.log"
+          $cfErr = "$env:RUNNER_TEMP\cloudflare-err.log"
+
+          $tunnel = Start-Process `
+            -FilePath $cf `
+            -ArgumentList @(
+              'tunnel',
+              '--protocol',
+              'http2',
+              '--no-autoupdate',
+              '--loglevel',
+              'info',
+              '--url',
+              'http://127.0.0.1:6080'
+            ) `
+            -PassThru `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput $cfOut `
+            -RedirectStandardError $cfErr
+
+          Write-Host "CLOUDFLARED PID: $($tunnel.Id)"
+
+          # --------------------------------
+          # Find Quick Tunnel URL
+          # --------------------------------
+
+          $publicURL = $null
+          $deadline = (Get-Date).AddMinutes(4)
+
+          while ((Get-Date) -lt $deadline) {
+
+            if ($tunnel.HasExited) {
+              throw "Cloudflare exited."
+            }
+
+            $logs = ''
+
+            foreach ($file in @($cfOut,$cfErr)) {
+              if (Test-Path $file) {
+                $logs += "`n" + (
+                  Get-Content $file -Raw `
+                    -ErrorAction SilentlyContinue
+                )
+              }
+            }
+
+            $match = [regex]::Match(
+              $logs,
+              'https://[a-zA-Z0-9-]+\.trycloudflare\.com'
+            )
+
+            if ($match.Success) {
+              $publicURL = $match.Value
+              break
+            }
+
+            Start-Sleep 2
+          }
+
+          if (-not $publicURL) {
+            if (Test-Path $cfErr) {
+              Get-Content $cfErr -Tail 100
+            }
+
+            throw "Quick Tunnel URL not found."
+          }
+
+          Write-Host "CLOUDFLARE URL CREATED"
+
+          # --------------------------------
+          # Build noVNC URL
+          # --------------------------------
+
+          $desktop = "$publicURL/vnc.html?autoconnect=true&resize=scale&path=websockify"
+
+          # --------------------------------
+          # Test public HTTP
+          # --------------------------------
+
+          $publicReady = $false
+          $lastError = ''
+
+          for ($i=0; $i -lt 45; $i++) {
+
+            if ($tunnel.HasExited) {
+              throw "Cloudflare stopped."
+            }
+
+            try {
+              $r = Invoke-WebRequest `
+                "$publicURL/vnc.html" `
+                -UseBasicParsing `
+                -TimeoutSec 10
+
+              if ($r.StatusCode -eq 200) {
+                $publicReady = $true
+                break
+              }
+            }
+            catch {
+              $lastError = $_.Exception.Message
+            }
+
+            Start-Sleep 2
+          }
+
+          if (-not $publicReady) {
+
+            Write-Host "===== CLOUDFLARE LOGS ====="
+
+            if (Test-Path $cfErr) {
+              Get-Content $cfErr -Tail 100
+            }
+
+            throw "Public HTTP test failed: $lastError"
+          }
+
+          # --------------------------------
+          # GitHub Summary
+          # --------------------------------
+
+          $summary = @"
+
+          ## Windows 11 ARM64 Desktop
+
+          **Status:** PUBLIC HTTP TEST PASSED
+
+          **Desktop URL:**
+
+          $desktop
+
+          **Operating System:** Windows 11 Enterprise ARM64
+
+          **VNC:** TightVNC x64 emulation
+
+          **Mirror Driver:** Disabled
+
+          **Display:** noVNC
+
+          **Tunnel:** TryCloudflare HTTP/2
+
+          **VNC Authentication:** Disabled
+
+          **Runtime:** Up to 360 minutes
+
+          "@
+
+          Add-Content $env:GITHUB_STEP_SUMMARY $summary
+
+          Write-Host ""
+          Write-Host "======================================"
+          Write-Host "WINDOWS 11 DESKTOP READY"
+          Write-Host "PUBLIC HTTP TEST PASSED"
+          Write-Host "======================================"
+          Write-Host $desktop
+          Write-Host "======================================"
+
+          # --------------------------------
+          # Keep processes alive
+          # --------------------------------
+
+          while ($true) {
+
+            if ($ws.HasExited) {
+              throw "Websockify stopped."
+            }
+
+            if ($tunnel.HasExited) {
+              throw "Cloudflare stopped."
+            }
+
+            if ((Get-Service tvnserver).Status -ne 'Running') {
+              throw "TightVNC service stopped."
+            }
+
+            if (-not (Test-NetConnection 127.0.0.1 `
+                -Port 6080 -InformationLevel Quiet)) {
+              throw "noVNC port stopped responding."
+            }
+
+            Start-Sleep 15
+          }
